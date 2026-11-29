@@ -47,12 +47,13 @@ ELE 的派生结果会不会随 OEM Open → OEM Closed 改变，**公开资料�
 既然拿不到依据，就用板 B 实测，并把结果设成硬门槛：
 
 1. **板 B 先关断。** 它的钱包是测试数据，丢了可以接受。
-2. 板 B 关断后冷启动，在**原件**上跑 Stage 1 的逐钱包只读探针。必须对关断前已存在的每一个钱包都打印 `PROBE PASS`。
-3. 第 2 步不通过，说明 HUK 随生命周期变了：
+2. 板 B 关断后冷启动，在**原件**上跑 Stage 1 的逐钱包只读探针。必须对关断前已存在的每一个钱包都打印 `PROBE PASS`。这一步证的是「读」。
+2b. 再在板 B 上跑 `kms/test/run-full-e2e.sh`，必须 41/41。E2E 会新建钥匙、签名、写入安全存储，证的是 Closed 状态下的「写」。跑完再跑一次只读探针，旧钱包仍须全部 PASS。
+3. 第 2 步不通过，说明 HUK 随生命周期变了（第 2b 步不通过，也按这一条处理，先不放行 C、A）：
    - 板 B 的旧钱包作废；
    - **板 C、板 A 一律不关断，保持 OEM Open**；
    - 板 A 要关断，必须先另立方案，在 Open 状态下把生产资产迁移出去：用户钱包走社交恢复，DVT 的 BLS / operator 私钥轮换并在链上重新注册。
-4. 第 2 步通过，也只说明「这一版 ELE 固件、这一颗芯片修订」不受影响。板 C、板 A 动手前必须确认：
+4. 第 2、2b 步都通过，也只说明「这一版 ELE 固件、这一颗芯片修订」不受影响。板 C、板 A 动手前必须确认：
    - 芯片修订和 ELE 固件版本与板 B 相同。这两项在步骤 6 的 U-Boot 启动信息里抄下来；
    - 板 A 上 TEE 托管的业务密钥另有恢复路径。也就是说，即使关断后读不出，也可以通过轮换恢复业务。
 
@@ -178,6 +179,8 @@ make SOC=iMX9 REV=A1 TEE=tee.bin flash_singleboot_gdet_auto
    - `Revocations = 0x0`
    - `Source set = OEM`
    
+   `Revocations = 0x0` 表示不吊销任何 SRK，签名只用 SRK1。**SRK1 泄露或丢失后如何切到 SRK2–4（吊销位、新签名、熔丝），Stage 2 不处理，需另立文档。** SRK2–4 的私钥照样按步骤 1 离线保管，那份文档要用到。
+
    执行 `./cst -i csf_uboot_atf.txt -o signed-u-boot-atf-container.img`。把输出改名回 `u-boot-atf-container.img`，再重跑步骤 3 的 make，得到整份 `flash.bin`。
 2. **SPL 容器**：用 `csf_boot_image.txt` 的结构，偏移取这次日志里的值，执行 `./cst -i csf_boot_image.txt -o signed-flash.bin`。不要对 ELE 容器跑 CST。
 3. **方案 A 的 OS 容器**：在**单独的目录**里运行 `make SOC=iMX9 REV=A1 KERNEL_DTB=<板上实际用的 dtb，例如 imx93-11x11-frdm.dtb> flash_kernel`。`soc.mak` 的默认 DTB 是 EVK 的，所以必须显式指定。Image 和 DTB 取自这块板 FAT 分区上正在用的文件，并记录 sha256。
@@ -318,9 +321,9 @@ No Events Found!
 | 6 | 这份 tee 就是 Stage 1 验证过的 `4d259970…` | | | |
 | 7 | 5c 确认了实际启动路径；在原件上跑只读探针结果是 PASS | | | |
 | 8 | 恢复包（签名 bootloader、签名 OS、恢复步骤）已有两份离线备份 | | | |
-| 9 | SRK 私钥和 `key_pass.txt` 有两份离线备份 | | | |
+| 9 | SRK 私钥和 `key_pass.txt` 有两份离线备份；Stage 1 的 TA 签名私钥（`ta_sign_rsa4096.pem`）也有两份离线备份。关断后丢了 TA 私钥，就要用 SRK 重签整份 bootloader 才能换 TA 钥匙 | | | |
 | 10 | 没有用指南 429–436 行的示例值 | | | |
-| 11 | **板 C、板 A 专用：** 板 B 关断后的只读探针 PASS，恢复演练 PASS（HUK 一节）；CPU 修订和 ELE 版本与板 B 相同 | — | | |
+| 11 | **板 C、板 A 专用：** 板 B 关断后的只读探针 PASS、`run-full-e2e.sh` 41/41、恢复演练 PASS（HUK 一节、步骤 10）；CPU 修订和 ELE 版本与板 B 相同 | — | | |
 | 12 | **板 A 专用：** 业务密钥的恢复路径已经书面确认 | — | — | |
 | 13 | 纸上写着 `GO CLOSE <板号>` | | | |
 
@@ -378,7 +381,11 @@ FB: done
 3. 拨回 eMMC 冷启动，`No Events Found!`，进 Linux；
 4. 跑只读探针。
 
-再演练一次「USB 下载 `signed-flash.bin`」能在 Closed 状态下被接受。四步都通过，才放行板 C。
+再演练一次「USB 下载 `signed-flash.bin`」能在 Closed 状态下被接受。
+
+最后在板 B 上跑 `kms/test/run-full-e2e.sh`，必须 41/41，再跑一次只读探针。
+
+以上全部通过，才放行板 C。
 
 ### 步骤 11　换下一块板
 
@@ -411,6 +418,7 @@ CST 版本、SPSDK 版本、方案选择、方案 B 补丁的 sha256：
 ## 仍未核实
 
 - ELE 派生密钥是否随生命周期变化。公开资料矛盾，拿不到 SRM，靠板 B 实测（见上文）。
+- SRK 吊销与切换流程（SRK1 → SRK2–4）。不在本文范围，另立文档。
 - OEM Closed 状态下，USB 下载是否只接受签名镜像。步骤 10 在板 B 上实测。
 - SPSDK `nxpimage ahab parse` 在所装版本下的确切参数和输出字段。
 - i.MX93 A1 的勘误、GDET 熔丝状态、配套的 CST 版本号。

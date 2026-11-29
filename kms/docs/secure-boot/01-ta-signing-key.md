@@ -97,7 +97,7 @@ python3 -c "import sys;b=open(sys.argv[1],'rb').read();a=open('app.img','rb').re
 
 - 私钥 `~/.airaccount/ta-signing/ta_sign_rsa4096.pem`，权限 600；公钥是同目录的 `.pub.pem`。三块板共用一把，公钥模数 sha256 前缀 `8a188acbace8f8d7`。
 - 私钥不上板、不进仓库、不写进本文。主人另做一份离线备份。
-- 私钥丢了也不会丢钱包：可以回退到默认钥匙版的 OP-TEE，再用默认钥匙签 TA。
+- 私钥丢了也不会丢钱包：可以回退到默认钥匙版的 OP-TEE，再用默认钥匙签 TA。**这只在 OEM Open 时成立。** Stage 2 关断后，bootloader 必须用 SRK 签名；那时丢了 TA 私钥，就要用 SRK 重签整份 bootloader 才能换 TA 钥匙。所以 TA 私钥的离线备份也列进了 Stage 2 步骤 9 的检查单。
 
 ## 前置条件和检查清单
 
@@ -184,7 +184,7 @@ echo "$D" > /root/secboot-current           # 之后只用这个确切目录，�
 # 钱包清单：从实际数据库只读导出。失败或为空就停
 sqlite3 -readonly "$DB" 'select key_id from wallets order by key_id;' > wallets.txt
 test -s wallets.txt
-grep -vcE '^[0-9a-f-]{36}$' wallets.txt | grep -qx 0    # 每行都是 UUID
+if grep -qvE '^[0-9a-f-]{36}$' wallets.txt; then echo '有非 UUID 的行'; exit 1; fi
 wc -l < wallets.txt
 
 sqlite3 "$DB" ".backup '$D/kms.db.bak'"      # 一致性备份（WAL 也一并处理）
@@ -229,10 +229,20 @@ shasum -a 256 old-flash.bin
 
 启动 kms-api，在旧 OP-TEE 上跑一遍下文的「只读探针」，结果必须通过。这一遍是基线，证明探针本身能用，也证明 API key、日志路径都配对了。跑完 `systemctl stop kms-api.service`。
 
+再确认探针**不改 TEE 存储**。后面「还原后 diff 必须无输出」靠的就是这一点：
+
+```bash
+D=$(cat /root/secboot-current)
+(cd /var/lib/tee && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$D/tee-files.after-probe.sha256"
+diff "$D/tee-files.sha256" "$D/tee-files.after-probe.sha256"
+```
+
+`diff` 必须没有输出。有输出就停：记下变了哪些文件，查清是谁写的，再决定是否继续。这时还没写过任何系统区域，停下来不需要回退。
+
 | 可逆？ | 是 |
 |---|---|
 | 执行前确认 | 串口上没有 `saveenv`；`dd` 的方向是 `if=` 设备、`of=` 普通文件 |
-| 失败如何发现 | 任何命令非 0 退出；Mac 上校验失败；`wallets.txt` 为空；基线探针不过 |
+| 失败如何发现 | 任何命令非 0 退出；Mac 上校验失败；`wallets.txt` 为空；基线探针不过；探针前后的 TEE 存储哈希不同 |
 | 回退方法 | 删除这次的备份目录，恢复服务和 timer。到这里还没写过任何系统区域 |
 
 ## 只读探针（阶段 1.4、2、3、5 通用）
@@ -267,11 +277,11 @@ test "$(grep -c '^200 ' "$D/probe-http.txt")" = "$N"
 while read -r kid; do
   test "$(grep -c "using TA-issued challenge nonce for key_id=$kid" "$D/probe-log.txt")" = 1
 done < "$D/wallets.txt"
-! grep -q 'falling back to host-random challenge' "$D/probe-log.txt"
+if grep -q 'falling back to host-random challenge' "$D/probe-log.txt"; then echo '出现 fallback'; exit 1; fi
 echo "PROBE PASS $N wallets"
 ```
 
-`set -e` 下任何一条判定不成立，脚本都会中止，不会打印 `PROBE PASS`。日志文件拿不到，按失败处理。探针会往 REE 侧的 `kms.db` 写 challenge 记录，那是 SQLite，已在 1.3 里备份过，不是 TEE 存储。
+任何一条判定不成立，脚本都会中止，不会打印 `PROBE PASS`。注意：bash 对以 `!` 取反的命令不触发 `set -e`，所以本文的判定一律写成 `test …` 或 `if …; then exit 1; fi`，不用 `! cmd`。日志文件拿不到，按失败处理。探针会往 REE 侧的 `kms.db` 写 challenge 记录，那是 SQLite，已在 1.3 里备份过，不是 TEE 存储。
 
 ## 试跑时的存储副本（阶段 2、3 通用）
 
@@ -478,11 +488,14 @@ head -c $(stat -c %s /root/flash-our.bin 2>/dev/null || echo 2207744) /dev/mmcbl
 5. 板 B：再跑 `kms/test/run-full-e2e.sh`，必须 41/41。E2E 会建钥、签名。板 A、C 不跑 E2E。
 6. 板 A：DVT 用 TEE 里的 BLS / operator 私钥做一次签名，确认正常。
 
-**一旦恢复了服务、有了新的写入，就不能再直接退回 1.3 的快照**，否则快照之后新建的钱包会丢。之后要回退，必须先重新做一次 1.3。
+回退分两种，动的东西不同，现场不要混用：
+
+- **只回退 bootloader 和 TA**（新 OP-TEE 或新 TA 有问题，但存储完好）：按阶段 4 的回退方法写回 `old-flash.bin`，从 `optee_armtz.tgz` 取回旧 TA。**不碰 `/var/lib/tee`，也不碰 `kms.db`。** 服务恢复后新建的钱包会保留，旧 OP-TEE 照样能读，因为两版的 HUK 和存储格式相同（见「为什么钱包数据不受影响」）。回退后在原件上跑一次探针；这时探针要用重新导出的 `wallets.txt`。
+- **还原 1.3 的存储快照**：只在原件被改坏时用（探针对 1.3 清单里的钱包不过）。快照之后新建的钱包会丢。所以服务一旦恢复、有了新写入，要先停服务、重新做一次 1.3，把新钱包也备份进去，再考虑还原。
 
 | 失败如何发现 | 探针不过；健康检查失败；E2E 不是 41/41；DVT 签名失败 |
 |---|---|
-| 回退方法 | 服务还没恢复时：同阶段 4 的回退方法。服务已恢复、有新写入时：先停服务，重新做 1.3，再回退 |
+| 回退方法 | 见上面两种回退；存储完好时只用第一种 |
 
 如果原件被改坏，恢复步骤是：
 
