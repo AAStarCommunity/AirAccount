@@ -180,7 +180,6 @@ BOARD=B                                    # 每块板改
 DB=/opt/airaccount/kms.db                  # 按 1.1 的结论
 D=/root/secboot-backup-$BOARD-$(date +%Y%m%d-%H%M%S); mkdir "$D"; cd "$D"
 echo "$D" > /root/secboot-current           # 之后只用这个确切目录，不用通配符
-[ -e /root/secboot-first ] || echo "$D" > /root/secboot-first   # 只记第一次；还原存储快照只用它
 
 # 钱包清单：从实际数据库只读导出。失败或为空就停
 sqlite3 -readonly "$DB" 'select key_id from wallets order by key_id;' > wallets.txt
@@ -211,6 +210,20 @@ test "$(stat -f %z mmcblk0boot0.img)" = "$(cat boot0.size)"
 ```
 
 任何一条失败，都不进入下一步。
+
+**记下第一次备份。** Mac 上的校验全部通过后，回到板上执行。还原存储快照只认这个指针：
+
+```bash
+set -euo pipefail
+if [ -e /root/secboot-first ]; then
+  cat /root/secboot-first     # 已经有指针：必须是本轮记录表里写的那个目录，而且目录还在；否则停，查清楚再继续
+  test -d "$(cat /root/secboot-first)"
+else
+  cat /root/secboot-current > /root/secboot-first
+fi
+```
+
+把 `cat /root/secboot-first` 的结果抄进记录表。1.3 失败、按回退删掉备份目录时，如果 `/root/secboot-first` 指向的就是被删的目录，一并删掉它。
 
 **确定板上旧 bootloader 的实际长度。** 不要按原厂文件的长度去截：
 
@@ -253,7 +266,7 @@ diff "$D/tee-files.sha256" "$D/tee-files.after-probe.sha256"
 |---|---|
 | 执行前确认 | 串口上没有 `saveenv`；`dd` 的方向是 `if=` 设备、`of=` 普通文件 |
 | 失败如何发现 | 任何命令非 0 退出；Mac 上校验失败；`wallets.txt` 为空；基线探针不过；探针前后的 TEE 存储哈希不同 |
-| 回退方法 | 删除这次的备份目录，恢复服务和 timer。到这里还没写过任何系统区域 |
+| 回退方法 | 删除这次的备份目录；若 `/root/secboot-first` 指向它，一并删除；恢复服务和 timer。到这里还没写过任何系统区域 |
 
 ## 只读探针（阶段 1.4、2、3、5 通用）
 
@@ -519,9 +532,11 @@ echo READBACK OK
 1. 先写回旧 bootloader 和旧 TA；
 2. 停 kms-api 和 tee-supplicant；
 3. 把坏目录改名留作现场；
-4. 从 `$(cat /root/secboot-first)/var-lib-tee.tgz` 整目录解回；
-5. 用同一目录的 `kms.db.bak` 恢复同一批数据库；
-6. 逐个 UUID 跑探针。
+4. 核对 `cat /root/secboot-first` 等于记录表里的「第一次备份目录」，不一致就停；
+5. 从 `$(cat /root/secboot-first)/var-lib-tee.tgz` 整目录解回；
+6. 用同一目录的 `kms.db.bak` 恢复同一批数据库；
+7. `cat /root/secboot-first > /root/secboot-current`，让探针用第一次备份里的 `wallets.txt`；
+8. 逐个 UUID 跑探针。
 
 ## 阶段 6　换下一块板
 
