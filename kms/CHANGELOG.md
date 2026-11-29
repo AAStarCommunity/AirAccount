@@ -9,6 +9,10 @@
 - **生产 TA 不受影响**：`mx93-build.sh` 编的是 `ree-fs-only`，不发任何 RPMB 调用。这是开启 RPMB（#50）的前置修复。
 - SDK 升到 v0.10.0 单独作为里程碑来做，见 `docs/agent/milestone-sdk-v0.10.0.md`。
 
+### Host — EIP-712 便利签名器对齐链上 verifier（SignX402Payment 请求字段为 breaking 变更）
+- **`SignMicropaymentVoucher` 修正 typehash**：`Voucher.cumulativeAmount` 字段类型从 `uint256` 改成 `uint128`，与 SuperPaymaster `MicroPaymentChannel.sol` 的 `VOUCHER_TYPEHASH = keccak256("Voucher(bytes32 channelId,uint128 cumulativeAmount)")` 一致。改之前 typehash 不匹配，凭证签名链上验签必 revert。只改了 host 侧声明的字段类型，TA 编码器本身是通用的（uintN 统一左填充），无需改 TA。
+- **`SignX402Payment` 重写**（端点路径 `POST /kms/SignX402Payment`、鉴权方式、响应结构都不变，但请求字段 breaking 变更，旧调用方必须跟着改）：旧的 domain "SuperPaymaster"/"1" + `PaymentPayload(bytes32 paymentId,uint256 amount,address recipient,uint256 deadline)` 没有任何合约 verifier，链上从来验不过。新结构对齐 SuperPaymaster `X402Facilitator.sol` `_verifyX402Auth`：domain name "X402Facilitator"、version "1"、chainId 取请求的 chainId、verifyingContract 取请求的 verifyingContract（即 X402Facilitator 地址）；primaryType 为 `X402PaymentAuthorization(address from,address to,address asset,uint256 amount,uint256 maxFee,uint256 validBefore,bytes32 nonce)`。请求字段改为 `keyId / hdPath / chainId / verifyingContract / from / to / asset / amount / maxFee / validBefore / nonce / webAuthnAssertion`，删除了 `paymentId / recipient / deadline`。字段校验仍走 SignTypedData 按声明类型校验（address=20 字节、bytes32=32 字节、uint=十进制或 0x 十六进制）。两项都只改 CA，TA 不变。
+
 ## 0.30.0-beta.1 (组装中 · Beta7) — KMS+node+DVT 协调预发布
 
 > ⚠️ **未发布,release 分支组装中**。GitHub 标 pre-release。内容闸门见 `docs/agent/release-0.30.0-beta.1.md`(#195/#196/serial PR/DVT/安全检查)。

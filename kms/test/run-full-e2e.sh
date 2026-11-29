@@ -182,8 +182,9 @@ inner=k(bytes(buf))
 print(k(b'\x19Ethereum Signed Message:\n32'+inner).hex())"; }
 
 # P2 便利签名 op = host 构造 EIP-712 typed-data 发给 TA sign_typed_data。各 digest = eip712(domain,struct)。
-# x402: SuperPaymaster/1 · PaymentPayload(bytes32 paymentId,uint256 amount,address recipient,uint256 deadline)
-# $1=verifyingContract $2=paymentId(64hex) $3=amount $4=recipient $5=deadline
+# x402: X402Facilitator/1 · X402PaymentAuthorization(address from,address to,address asset,uint256 amount,uint256 maxFee,uint256 validBefore,bytes32 nonce)
+# 对齐 SuperPaymaster X402Facilitator.sol _verifyX402Auth 的 X402_AUTH_TYPEHASH
+# $1=verifyingContract $2=from $3=to $4=asset $5=amount $6=maxFee $7=validBefore $8=nonce(64hex)
 x402_digest() { python3 -c "
 from Crypto.Hash import keccak
 def k(b):
@@ -191,12 +192,12 @@ def k(b):
 def u(n): return int(n).to_bytes(32,'big')
 def a(h): return b'\x00'*12+bytes.fromhex(h[2:] if h[:2]=='0x' else h)
 dth=k(b'EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)')
-ds=k(dth+k(b'SuperPaymaster')+k(b'1')+u(11155111)+a('$1'))
-sth=k(b'PaymentPayload(bytes32 paymentId,uint256 amount,address recipient,uint256 deadline)')
-hs=k(sth+bytes.fromhex('$2')+u('$3')+a('$4')+u('$5'))
+ds=k(dth+k(b'X402Facilitator')+k(b'1')+u(11155111)+a('$1'))
+sth=k(b'X402PaymentAuthorization(address from,address to,address asset,uint256 amount,uint256 maxFee,uint256 validBefore,bytes32 nonce)')
+hs=k(sth+a('$2')+a('$3')+a('$4')+u('$5')+u('$6')+u('$7')+bytes.fromhex('$8'))
 print(k(b'\x19\x01'+ds+hs).hex())"; }
 
-# micropayment: MicroPaymentChannel/1.0.0 · Voucher(bytes32 channelId,uint256 cumulativeAmount)
+# micropayment: MicroPaymentChannel/1.0.0 · Voucher(bytes32 channelId,uint128 cumulativeAmount)
 # $1=verifyingContract $2=channelId(64hex) $3=cumulativeAmount
 micropay_digest() { python3 -c "
 from Crypto.Hash import keccak
@@ -206,7 +207,7 @@ def u(n): return int(n).to_bytes(32,'big')
 def a(h): return b'\x00'*12+bytes.fromhex(h[2:] if h[:2]=='0x' else h)
 dth=k(b'EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)')
 ds=k(dth+k(b'MicroPaymentChannel')+k(b'1.0.0')+u(11155111)+a('$1'))
-sth=k(b'Voucher(bytes32 channelId,uint256 cumulativeAmount)')
+sth=k(b'Voucher(bytes32 channelId,uint128 cumulativeAmount)')
 hs=k(sth+bytes.fromhex('$2')+u('$3'))
 print(k(b'\x19\x01'+ds+hs).hex())"; }
 
@@ -313,8 +314,8 @@ chk "POST /kms/revoke-p256-session-key" "$(post_path_code /kms/revoke-p256-sessi
 
 echo -e "${YEL}[7d] P2 SuperPaymaster convenience signers (WebAuthn ceremony)${NC}"
 # Same auth as SignTypedData: replay-protected ceremony, no legacy passkey.
-WA=$(ceremony_payload "$KEYID" "$(x402_digest "$ADDR" "$KX" 1000000 "$ADDR" 9999999999)")  # #68: EIP-712 PaymentPayload
-chk "POST /kms/SignX402Payment" "$(post_path_code /kms/SignX402Payment SignX402Payment "{\"keyId\":\"$KEYID\",\"chainId\":11155111,\"verifyingContract\":\"$ADDR\",\"paymentId\":\"0x$KX\",\"amount\":\"1000000\",\"recipient\":\"$ADDR\",\"deadline\":\"9999999999\",\"webAuthnAssertion\":$WA}")" 200
+WA=$(ceremony_payload "$KEYID" "$(x402_digest "$ADDR" "$ADDR" "$ADDR" "$ADDR" 1000000 100 9999999999 "$KX")")  # #68: EIP-712 X402PaymentAuthorization
+chk "POST /kms/SignX402Payment" "$(post_path_code /kms/SignX402Payment SignX402Payment "{\"keyId\":\"$KEYID\",\"chainId\":11155111,\"verifyingContract\":\"$ADDR\",\"from\":\"$ADDR\",\"to\":\"$ADDR\",\"asset\":\"$ADDR\",\"amount\":\"1000000\",\"maxFee\":\"100\",\"validBefore\":\"9999999999\",\"nonce\":\"0x$KX\",\"webAuthnAssertion\":$WA}")" 200
 WA=$(ceremony_payload "$KEYID" "$(micropay_digest "$ADDR" "$KY" 500000)")  # #68: EIP-712 Voucher
 chk "POST /kms/SignMicropaymentVoucher" "$(post_path_code /kms/SignMicropaymentVoucher SignMicropaymentVoucher "{\"keyId\":\"$KEYID\",\"chainId\":11155111,\"verifyingContract\":\"$ADDR\",\"channelId\":\"0x$KY\",\"cumulativeAmount\":\"500000\",\"webAuthnAssertion\":$WA}")" 200
 # #52: GToken `from` MUST equal the real address derived from keyId+default hdPath
@@ -333,7 +334,7 @@ chk "GTokenAuth from sans-0x → 200 (normalized)" "$(post_path_code /kms/SignGT
 WA=$(ceremony "$KEYID")
 chk "GTokenAuth wrong from → reject" "$(post_path_code /kms/SignGTokenAuthorization SignGTokenAuthorization "{\"keyId\":\"$KEYID\",\"chainId\":11155111,\"gTokenAddress\":\"$ADDR\",\"from\":\"$ADDR\",\"to\":\"$ADDR\",\"value\":\"500000\",\"validAfter\":\"0\",\"validBefore\":\"9999999999\",\"nonce\":\"0x$KX\",\"webAuthnAssertion\":$WA}")" 400
 # Negative: no auth → reject (same gate as SignTypedData)
-chk "SignX402Payment no-auth → reject" "$(post_path_code /kms/SignX402Payment SignX402Payment "{\"keyId\":\"$KEYID\",\"chainId\":1,\"verifyingContract\":\"$ADDR\",\"paymentId\":\"0x$KX\",\"amount\":\"1\",\"recipient\":\"$ADDR\",\"deadline\":\"9999999999\"}")" 400
+chk "SignX402Payment no-auth → reject" "$(post_path_code /kms/SignX402Payment SignX402Payment "{\"keyId\":\"$KEYID\",\"chainId\":1,\"verifyingContract\":\"$ADDR\",\"from\":\"$ADDR\",\"to\":\"$ADDR\",\"asset\":\"$ADDR\",\"amount\":\"1\",\"maxFee\":\"1\",\"validBefore\":\"9999999999\",\"nonce\":\"0x$KX\"}")" 400
 
 echo -e "${YEL}[8] Cleanup${NC}"
 WA=$(ceremony "$KEYID")

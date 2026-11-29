@@ -596,7 +596,7 @@ pub struct SignMicropaymentVoucherRequest {
     /// Payment channel ID (0x…, 32 bytes)
     #[serde(rename = "channelId")]
     pub channel_id: String,
-    /// Cumulative amount (decimal or 0x… hex, up to uint256)
+    /// Cumulative amount (decimal or 0x… hex, up to uint128)
     #[serde(rename = "cumulativeAmount")]
     pub cumulative_amount: String,
     /// WebAuthn ceremony assertion (challenge-bound, replay-protected). Required if no Bearer JWT.
@@ -635,7 +635,9 @@ pub struct SignGTokenAuthorizationRequest {
 }
 
 /// `POST /kms/SignX402Payment`
-/// Builds SuperPaymaster x402 PaymentPayload EIP-712 struct and signs.
+/// Builds the X402Facilitator EIP-712 X402PaymentAuthorization struct and signs it.
+/// Verified on-chain by SuperPaymaster `X402Facilitator.sol` `_verifyX402Auth`
+/// (domain name "X402Facilitator", version "1"; SignatureCheckerLib.isValidSignatureNowCalldata).
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SignX402PaymentRequest {
     #[serde(rename = "keyId")]
@@ -644,18 +646,25 @@ pub struct SignX402PaymentRequest {
     pub hd_path: String,
     #[serde(rename = "chainId")]
     pub chain_id: u64,
-    /// SuperPaymaster contract address (0x…, 20 bytes)
+    /// X402Facilitator contract address (0x…, 20 bytes) — EIP-712 domain verifyingContract
     #[serde(rename = "verifyingContract")]
     pub verifying_contract: String,
-    /// Unique payment ID (0x…, 32 bytes)
-    #[serde(rename = "paymentId")]
-    pub payment_id: String,
+    /// Payer address (0x…, 20 bytes) — recovered on-chain as `from`
+    pub from: String,
+    /// Payee address (0x…, 20 bytes)
+    pub to: String,
+    /// Asset (ERC-20) contract address (0x…, 20 bytes)
+    pub asset: String,
     /// Amount to settle (decimal or 0x… hex)
     pub amount: String,
-    /// Recipient address (0x…)
-    pub recipient: String,
-    /// Deadline Unix timestamp (decimal or 0x… hex)
-    pub deadline: String,
+    /// Maximum fee (decimal or 0x… hex)
+    #[serde(rename = "maxFee")]
+    pub max_fee: String,
+    /// Expiry Unix timestamp (decimal or 0x… hex)
+    #[serde(rename = "validBefore")]
+    pub valid_before: String,
+    /// 32-byte random nonce (0x…)
+    pub nonce: String,
     /// WebAuthn ceremony assertion (challenge-bound, replay-protected). Required if no Bearer JWT.
     #[serde(rename = "webAuthnAssertion", default)]
     pub webauthn_assertion: Option<WebAuthnAssertion>,
@@ -3176,7 +3185,9 @@ impl KmsApiServer {
                     },
                     JsonEip712TypeField {
                         name: "cumulativeAmount".to_string(),
-                        field_type: "uint256".to_string(),
+                        // uint128 to match MicroPaymentChannel.sol VOUCHER_TYPEHASH:
+                        // keccak256("Voucher(bytes32 channelId,uint128 cumulativeAmount)")
+                        field_type: "uint128".to_string(),
                     },
                 ],
             }],
@@ -3308,6 +3319,12 @@ impl KmsApiServer {
         self.sign_typed_data(bearer, std_req).await
     }
 
+    /// `POST /kms/SignX402Payment`
+    /// Signs the EIP-712 struct verified on-chain by SuperPaymaster
+    /// `X402Facilitator.sol` `_verifyX402Auth`:
+    ///   domain: name "X402Facilitator", version "1", chainId, verifyingContract (facilitator)
+    ///   type:   X402PaymentAuthorization(address from,address to,address asset,
+    ///           uint256 amount,uint256 maxFee,uint256 validBefore,bytes32 nonce)
     pub async fn sign_x402_payment(
         &self,
         bearer: Option<String>,
@@ -3317,49 +3334,73 @@ impl KmsApiServer {
             key_id: req.key_id,
             hd_path: req.hd_path,
             domain: JsonEip712Domain {
-                name: Some("SuperPaymaster".to_string()),
+                name: Some("X402Facilitator".to_string()),
                 version: Some("1".to_string()),
                 chain_id: Some(req.chain_id),
                 verifying_contract: Some(req.verifying_contract),
             },
-            primary_type: "PaymentPayload".to_string(),
+            primary_type: "X402PaymentAuthorization".to_string(),
             types: vec![JsonEip712TypeDef {
-                name: "PaymentPayload".to_string(),
+                name: "X402PaymentAuthorization".to_string(),
                 fields: vec![
                     JsonEip712TypeField {
-                        name: "paymentId".to_string(),
-                        field_type: "bytes32".to_string(),
+                        name: "from".to_string(),
+                        field_type: "address".to_string(),
+                    },
+                    JsonEip712TypeField {
+                        name: "to".to_string(),
+                        field_type: "address".to_string(),
+                    },
+                    JsonEip712TypeField {
+                        name: "asset".to_string(),
+                        field_type: "address".to_string(),
                     },
                     JsonEip712TypeField {
                         name: "amount".to_string(),
                         field_type: "uint256".to_string(),
                     },
                     JsonEip712TypeField {
-                        name: "recipient".to_string(),
-                        field_type: "address".to_string(),
+                        name: "maxFee".to_string(),
+                        field_type: "uint256".to_string(),
                     },
                     JsonEip712TypeField {
-                        name: "deadline".to_string(),
+                        name: "validBefore".to_string(),
                         field_type: "uint256".to_string(),
+                    },
+                    JsonEip712TypeField {
+                        name: "nonce".to_string(),
+                        field_type: "bytes32".to_string(),
                     },
                 ],
             }],
             message: vec![
                 JsonEip712FieldValue {
-                    name: "paymentId".to_string(),
-                    value: serde_json::Value::String(req.payment_id),
+                    name: "from".to_string(),
+                    value: serde_json::Value::String(req.from),
+                },
+                JsonEip712FieldValue {
+                    name: "to".to_string(),
+                    value: serde_json::Value::String(req.to),
+                },
+                JsonEip712FieldValue {
+                    name: "asset".to_string(),
+                    value: serde_json::Value::String(req.asset),
                 },
                 JsonEip712FieldValue {
                     name: "amount".to_string(),
                     value: serde_json::Value::String(req.amount),
                 },
                 JsonEip712FieldValue {
-                    name: "recipient".to_string(),
-                    value: serde_json::Value::String(req.recipient),
+                    name: "maxFee".to_string(),
+                    value: serde_json::Value::String(req.max_fee),
                 },
                 JsonEip712FieldValue {
-                    name: "deadline".to_string(),
-                    value: serde_json::Value::String(req.deadline),
+                    name: "validBefore".to_string(),
+                    value: serde_json::Value::String(req.valid_before),
+                },
+                JsonEip712FieldValue {
+                    name: "nonce".to_string(),
+                    value: serde_json::Value::String(req.nonce),
                 },
             ],
             webauthn_assertion: req.webauthn_assertion,

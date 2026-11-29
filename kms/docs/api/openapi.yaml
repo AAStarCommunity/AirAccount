@@ -390,7 +390,7 @@ paths:
   /kms/SignX402Payment:
     post:
       tags: [EIP-712 & SuperPaymaster]
-      summary: Sign an x402 PaymentPayload (API/agent pay-per-call)
+      summary: Sign an X402PaymentAuthorization for X402Facilitator._verifyX402Auth (x402 pay-per-call)
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/SignX402PaymentRequest' } } } }
       responses:
         '200': { description: Signature, content: { application/json: { schema: { $ref: '#/components/schemas/SignatureResponse' } } } }
@@ -733,7 +733,7 @@ components:
         chainId: { type: integer, format: int64 }
         verifyingContract: { type: string }
         channelId: { type: string, description: "0x… 32 bytes" }
-        cumulativeAmount: { type: string, description: uint256 }
+        cumulativeAmount: { type: string, description: uint128 }
         webAuthnAssertion: { $ref: '#/components/schemas/WebAuthnAssertion' }
     SignGTokenAuthorizationRequest:
       type: object
@@ -752,16 +752,20 @@ components:
         webAuthnAssertion: { $ref: '#/components/schemas/WebAuthnAssertion' }
     SignX402PaymentRequest:
       type: object
-      required: [keyId, chainId, verifyingContract, paymentId, amount, recipient, deadline]
+      description: X402PaymentAuthorization(address from,address to,address asset,uint256 amount,uint256 maxFee,uint256 validBefore,bytes32 nonce) under EIP-712 domain X402Facilitator/1/chainId/verifyingContract — verified on-chain by X402Facilitator.sol _verifyX402Auth
+      required: [keyId, chainId, verifyingContract, from, to, asset, amount, maxFee, validBefore, nonce]
       properties:
         keyId: { type: string }
         hdPath: { type: string }
         chainId: { type: integer, format: int64 }
-        verifyingContract: { type: string }
-        paymentId: { type: string, description: "0x… 32 bytes" }
+        verifyingContract: { type: string, description: "X402Facilitator contract, 0x… 20 bytes" }
+        from: { type: string, description: "payer, 0x… 20 bytes" }
+        to: { type: string, description: "payee, 0x… 20 bytes" }
+        asset: { type: string, description: "ERC-20 asset, 0x… 20 bytes" }
         amount: { type: string, description: uint256 }
-        recipient: { type: string }
-        deadline: { type: string }
+        maxFee: { type: string, description: uint256 }
+        validBefore: { type: string, description: "uint256 unix timestamp" }
+        nonce: { type: string, description: "0x… 32 bytes" }
         webAuthnAssertion: { $ref: '#/components/schemas/WebAuthnAssertion' }
     SignGrantSessionRequest:
       type: object
