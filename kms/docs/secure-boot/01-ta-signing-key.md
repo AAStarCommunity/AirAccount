@@ -180,6 +180,7 @@ BOARD=B                                    # 每块板改
 DB=/opt/airaccount/kms.db                  # 按 1.1 的结论
 D=/root/secboot-backup-$BOARD-$(date +%Y%m%d-%H%M%S); mkdir "$D"; cd "$D"
 echo "$D" > /root/secboot-current           # 之后只用这个确切目录，不用通配符
+[ -e /root/secboot-first ] || echo "$D" > /root/secboot-first   # 只记第一次；还原存储快照只用它
 
 # 钱包清单：从实际数据库只读导出。失败或为空就停
 sqlite3 -readonly "$DB" 'select key_id from wallets order by key_id;' > wallets.txt
@@ -213,13 +214,22 @@ test "$(stat -f %z mmcblk0boot0.img)" = "$(cat boot0.size)"
 
 **确定板上旧 bootloader 的实际长度。** 不要按原厂文件的长度去截：
 
+在 Mac 上、拷回的备份目录里执行。`M` 是阶段 0 编好的 mkimage，写绝对路径：
+
 ```bash
+set -euo pipefail
+M=<imx-mkimage 目录的绝对路径>/mkimage_imx8
 $M -soc IMX9 -parse mmcblk0boot0.img > parse-board.txt
 # 最后一个容器（APP 容器）的偏移 + 其中最后一项镜像的 Offset + Size，向上取整到 1 KiB，就是旧镜像长度 L
 # 原厂文件 L = 0x4f800 + 0x137800 + 0x94000 = 2207744
-head -c $L mmcblk0boot0.img > old-flash.bin
+L=                     # 填这次从 parse-board.txt 算出的十进制字节数；不填，下一行就中止
+test "$L" -gt 0
+head -c "$L" mmcblk0boot0.img > old-flash.bin
 shasum -a 256 old-flash.bin
 # L 之后到 boot0 结尾必须全是 0x00 或全是 0xff；不是就停，说明还有没解释的数据
+z=$(tail -c +$((L+1)) mmcblk0boot0.img | LC_ALL=C tr -d '\000' | wc -c)
+f=$(tail -c +$((L+1)) mmcblk0boot0.img | LC_ALL=C tr -d '\377' | wc -c)
+test "$z" -eq 0 || test "$f" -eq 0
 ```
 
 - `old-flash.bin` 的 sha256 等于 `9bbf2505…`：板上就是原厂镜像，直接用阶段 0 的 `flash-def.bin` / `flash-our.bin`。
@@ -254,16 +264,19 @@ diff "$D/tee-files.sha256" "$D/tee-files.after-probe.sha256"
 ```bash
 set -euo pipefail
 D=$(cat /root/secboot-current); BOARD=B
-LOG=/var/log/kms-api.log        # 1.1 记下的值；若是 journal，就改用 journalctl --since "$T0" 取本次日志
+LOG=/var/log/kms-api.log        # 1.1 记下的值
+# 若 1.1 确认日志在 journal：在下面 systemctl start 之前加一行 T0=$(date '+%Y-%m-%d %H:%M:%S')，
+# 并把 tail -c 那一行换成 journalctl -u kms-api.service --since "$T0" -o cat > "$D/probe-log.txt" 
 stat -c %s /var/lib/tee/dirf.db | awk '$1<512{exit 1}'
 O=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
 systemctl start kms-api.service
 for i in $(seq 30); do curl -sf http://127.0.0.1:3000/health >/dev/null && break; sleep 2; done
 API=http://127.0.0.1:3000
 AK=()                           # 板 A、C 是 fail-closed：AK=(-H "x-api-key: $KMS_API_KEY")
+# 下面用 ${AK[@]+"${AK[@]}"}：bash 4.4 以前，set -u 下展开空数组会报错，这种写法在各版本都不报错
 : > "$D/probe-http.txt"
 while read -r kid; do
-  code=$(curl -s -o /dev/null -w '%{http_code}' "${AK[@]}" -H 'Content-Type: application/json' \
+  code=$(curl -s -o /dev/null -w '%{http_code}' ${AK[@]+"${AK[@]}"} -H 'Content-Type: application/json' \
          -H 'x-amz-target: TrentService.BeginAuthentication' -d "{\"KeyId\":\"$kid\"}" $API/BeginAuthentication)
   echo "$code $kid" >> "$D/probe-http.txt"
 done < "$D/wallets.txt"
@@ -463,10 +476,13 @@ FB: done
 
 执行：断电，拨到 USB 下载并确认，上电，`uuu write-emmc.lst`；完成后断电，拨回 eMMC 启动。
 
-写完在串口 U-Boot 里执行 `mmc partconf 0`，必须和 1.1 的记录一致。进 Linux 后：
+写完在串口 U-Boot 里执行 `mmc partconf 0`，必须和 1.1 的记录一致。进 Linux 后，先把 `flash-our.bin` 拷到 `/root/`，再比对：
 
 ```bash
-head -c $(stat -c %s /root/flash-our.bin 2>/dev/null || echo 2207744) /dev/mmcblk0boot0 | sha256sum   # 等于 flash-our.bin
+set -euo pipefail
+N=$(stat -c %s /root/flash-our.bin)
+test "$(head -c "$N" /dev/mmcblk0boot0 | sha256sum | cut -d' ' -f1)" = "$(sha256sum /root/flash-our.bin | cut -d' ' -f1)"
+echo READBACK OK
 ```
 
 | 可逆？ | 是（OEM Open） |
@@ -490,8 +506,9 @@ head -c $(stat -c %s /root/flash-our.bin 2>/dev/null || echo 2207744) /dev/mmcbl
 
 回退分两种，动的东西不同，现场不要混用：
 
-- **只回退 bootloader 和 TA**（新 OP-TEE 或新 TA 有问题，但存储完好）：按阶段 4 的回退方法写回 `old-flash.bin`，从 `optee_armtz.tgz` 取回旧 TA。**不碰 `/var/lib/tee`，也不碰 `kms.db`。** 服务恢复后新建的钱包会保留，旧 OP-TEE 照样能读，因为两版的 HUK 和存储格式相同（见「为什么钱包数据不受影响」）。回退后在原件上跑一次探针；这时探针要用重新导出的 `wallets.txt`。
-- **还原 1.3 的存储快照**：只在原件被改坏时用（探针对 1.3 清单里的钱包不过）。快照之后新建的钱包会丢。所以服务一旦恢复、有了新写入，要先停服务、重新做一次 1.3，把新钱包也备份进去，再考虑还原。
+- **只回退 bootloader 和 TA**（新 OP-TEE 或新 TA 有问题，但存储完好）：按阶段 4 的回退方法写回 `old-flash.bin`，从 `optee_armtz.tgz` 取回旧 TA。**不碰 `/var/lib/tee`，也不碰 `kms.db`。** 服务恢复后新建的钱包会保留。按设计旧 OP-TEE 也能读它们，因为两版的 HUK 和存储格式相同（见「为什么钱包数据不受影响」）。**这是推断，没有实测**：试跑 A 只测了反方向（我们编的 OP-TEE 读 NXP 原版写的存储）。回退后在原件上跑一次探针；这时探针要用重新导出的 `wallets.txt`。
+- **还原 1.3 的存储快照**：只在原件被改坏时用（探针对 1.3 清单里的钱包不过）。快照之后新建的钱包会丢。所以服务一旦恢复、有了新写入，要先停服务、重新做一次 1.3，把现场留作取证，再考虑还原。
+  - 还原时用的是**第一次** 1.3 的目录：`$(cat /root/secboot-first)`，它的绝对路径也写在记录表里。重做 1.3 会改写 `/root/secboot-current`，新目录里装的是已经被改坏的存储，只能取证，不能用来还原。
 
 | 失败如何发现 | 探针不过；健康检查失败；E2E 不是 41/41；DVT 签名失败 |
 |---|---|
@@ -502,8 +519,8 @@ head -c $(stat -c %s /root/flash-our.bin 2>/dev/null || echo 2207744) /dev/mmcbl
 1. 先写回旧 bootloader 和旧 TA；
 2. 停 kms-api 和 tee-supplicant；
 3. 把坏目录改名留作现场；
-4. 从 `var-lib-tee.tgz` 整目录解回；
-5. 用 `kms.db.bak` 恢复同一批数据库；
+4. 从 `$(cat /root/secboot-first)/var-lib-tee.tgz` 整目录解回；
+5. 用同一目录的 `kms.db.bak` 恢复同一批数据库；
 6. 逐个 UUID 跑探针。
 
 ## 阶段 6　换下一块板
@@ -518,7 +535,7 @@ head -c $(stat -c %s /root/flash-our.bin 2>/dev/null || echo 2207744) /dev/mmcbl
 
 指纹和私钥不写进这张表。
 
-| 板子 | 日期 | 备份目录 / files.sha256 | 旧镜像长度 L / old-flash sha256 | TA 的 ELF 哈希 | 阶段 2 探针 | 阶段 3 探针 / 反向 | partconf 前→后 | 阶段 5 |
+| 板子 | 日期 | 第一次备份目录（绝对路径）/ files.sha256 | 旧镜像长度 L / old-flash sha256 | TA 的 ELF 哈希 | 阶段 2 探针 | 阶段 3 探针 / 反向 | partconf 前→后 | 阶段 5 |
 |---|---|---|---|---|---|---|---|---|
 | B | | | | | PASS N= | PASS / 拒绝码： | | 探针：　E2E：41/41 |
 | C | | | | | | | | 探针：　健康： |
@@ -543,6 +560,8 @@ head -c $(stat -c %s /root/flash-our.bin 2>/dev/null || echo 2207744) /dev/mmcbl
 
 - `usbboot-*.lst` 里的 `FB: acmd run mmcboot` 能否拉起 Linux。不能就断电，什么都没写过。
 - `write-emmc.lst` 能否在 1.5.243 下正常执行。语法和内置脚本一样，第一次用在板 B 上。
+- 旧 OP-TEE 能否读新 OP-TEE 写的对象（阶段 5 第一种回退依赖它）。是推断，没实测。
+- 板上 bash 的版本。探针已写成不依赖 4.4+ 的形式。
 - 反向验证时实际报出的错误码字样。
 - 板上的 `/proc/cmdline`、fdtfile、partconf、DB 和日志的实际路径。
 
