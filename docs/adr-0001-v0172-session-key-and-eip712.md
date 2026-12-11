@@ -1,7 +1,8 @@
 # ADR-0001: v0.17.2 兼容性 — Session-Key 签名格式迁移 + EIP-712 原生支持
 
 > 状态: 已采纳  
-> 日期: 2026-05-30  
+> 日期: 2026-05-30
+> 修订: 2026-11-29 18:48 +0700（示例的 domain 和 Voucher 类型改为与 MicroPaymentChannel.sol 一致："MicroPaymentChannel"/"1.0.0"，cumulativeAmount 为 uint128；原示例按 uint256 签出的签名链上验不过）  
 > 关联 Issue: [#6](https://github.com/AAStarCommunity/AirAccount/issues/6) [#7](https://github.com/AAStarCommunity/AirAccount/issues/7)  
 > 目标版本: v0.18.0
 
@@ -151,15 +152,15 @@ Authorization: x-api-key
 {
   "walletId": "...",
   "domain": {
-    "name": "SuperPaymaster",
-    "version": "1",
+    "name": "MicroPaymentChannel",
+    "version": "1.0.0",
     "chainId": 11155111,
     "verifyingContract": "0x..."
   },
   "types": {
     "Voucher": [
       {"name": "channelId", "type": "bytes32"},
-      {"name": "cumulativeAmount", "type": "uint256"}
+      {"name": "cumulativeAmount", "type": "uint128"}
     ]
   },
   "primaryType": "Voucher",
