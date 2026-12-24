@@ -6809,6 +6809,7 @@ function tgl(){var d=document.documentElement.classList.toggle('dark');document.
     let begin_registration = warp::path("BeginRegistration")
         .and(warp::post())
         .and(api_key_filter.clone())
+        .and(rl_filter.clone())
         .and(aws_kms_body())
         .and(warp::any().map(move || server_br.clone()))
         .and(warp::header::optional::<String>("origin"))
@@ -6819,6 +6820,7 @@ function tgl(){var d=document.documentElement.classList.toggle('dark');document.
     let complete_registration = warp::path("CompleteRegistration")
         .and(warp::post())
         .and(api_key_filter.clone())
+        .and(rl_filter.clone())
         .and(aws_kms_body())
         .and(warp::any().map(move || server_cr.clone()))
         .and_then(handle_complete_registration);
@@ -7400,5 +7402,43 @@ mod request_deser_tests {
             "DeriveAddressRequest deser failed: {:?}",
             r.err()
         );
+    }
+}
+
+#[cfg(test)]
+mod rate_limit_filter_tests {
+    use super::*;
+
+    /// BeginRegistration / CompleteRegistration now share the per-API-key
+    /// limiter with CreateKey. Pin the filter's behaviour: requests past the
+    /// limit for one key are rejected with RateLimitError, other keys unaffected.
+    #[tokio::test]
+    async fn rejects_past_limit_per_key() {
+        let f = warp::post()
+            .and(rate_limit_filter(RateLimiter::new(2, 100)))
+            .map(warp::reply);
+        for _ in 0..2 {
+            let ok = warp::test::request()
+                .method("POST")
+                .header("x-api-key", "k1")
+                .filter(&f)
+                .await;
+            assert!(ok.is_ok());
+        }
+        let third = warp::test::request()
+            .method("POST")
+            .header("x-api-key", "k1")
+            .filter(&f)
+            .await;
+        match third {
+            Err(rej) => assert!(rej.find::<RateLimitError>().is_some()),
+            Ok(_) => panic!("3rd request for k1 should be rate limited"),
+        }
+        let other = warp::test::request()
+            .method("POST")
+            .header("x-api-key", "k2")
+            .filter(&f)
+            .await;
+        assert!(other.is_ok());
     }
 }
