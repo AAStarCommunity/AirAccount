@@ -1108,6 +1108,12 @@ impl KmsApiServer {
         println!("⚠️  DEV-RPID build: localhost rpId/origin accepted — NOT a production image");
         println!("🌐 Allowed origins: {:?}", expected_origins);
         println!("🔑 Allowed rpIds: {:?}", rp_ids);
+        // Fail closed: an origin outside the rpId (e.g. a Related-Origin site)
+        // in KMS_ORIGIN would let that site's assertions operate wallets.
+        if let Err(e) = webauthn::validate_origins_within_rp_ids(&expected_origins, &rp_ids) {
+            eprintln!("❌ Refusing to start: invalid KMS_ORIGIN / KMS_RP_ID: {}", e);
+            std::process::exit(1);
+        }
         let rate_limiter = RateLimiter::from_env();
         println!("⏱️  Rate limiter: {}/min per API key", rate_limiter.limit());
         let agent_rl_limit = std::env::var("KMS_AGENT_RATE_LIMIT")
