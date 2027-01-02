@@ -1,0 +1,9 @@
+[Unit]
+Description=passkey trust boundary check (read-only)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/bin/passkey-trust-check.py
+# 有异常时脚本返回 1,这是巡检结果,不算服务故障。
+SuccessExitStatus=1
