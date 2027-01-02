@@ -623,6 +623,7 @@ components:
         KeySpec: { type: string, example: ECC_SECG_P256K1 }
         Origin: { type: string, example: AWS_KMS }
         PasskeyPublicKey: { type: string, description: "hex 0x04… 65-byte uncompressed P-256" }
+        CredentialId: { type: string, description: "optional; WebAuthn credential id of that passkey, base64url without padding, 1–1023 bytes decoded. Stored so BeginAuthentication returns it in allowCredentials. Invalid value → 400, no key created" }
     CreateKeyResponse: { type: object, properties: { KeyMetadata: { $ref: '#/components/schemas/KeyMetadata' }, Mnemonic: { type: string } } }
     ListKeysRequest: { type: object, properties: { Limit: { type: integer }, Marker: { type: string } } }
     DeleteKeyRequest:

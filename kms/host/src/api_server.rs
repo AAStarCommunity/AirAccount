@@ -54,6 +54,25 @@ pub struct CreateKeyRequest {
     /// P-256 PassKey public key in hex (0x04..., 65 bytes uncompressed) — mandatory
     #[serde(rename = "PasskeyPublicKey")]
     pub passkey_public_key: String,
+    /// Optional WebAuthn credential id of that passkey: base64url without padding,
+    /// 1–1023 bytes once decoded. Stored so BeginAuthentication can return it in
+    /// `allowCredentials`. Omitted = previous behaviour (no credential id recorded).
+    #[serde(rename = "CredentialId", skip_serializing_if = "Option::is_none", default)]
+    pub credential_id: Option<String>,
+}
+
+/// Validate an optional CreateKey `CredentialId` (base64url, no padding, 1–1023 bytes
+/// decoded — the WebAuthn credential id size limit).
+fn validate_credential_id(cid: &str) -> Result<()> {
+    let bytes = webauthn::b64url_decode(cid)
+        .map_err(|_| anyhow!("CredentialId must be base64url without padding"))?;
+    if bytes.is_empty() || bytes.len() > 1023 {
+        return Err(anyhow!(
+            "CredentialId must decode to 1-1023 bytes, got {}",
+            bytes.len()
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1280,6 +1299,12 @@ impl KmsApiServer {
             ));
         }
 
+        // Validate the optional credential id BEFORE touching the TA, so a bad
+        // value never leaves a wallet behind.
+        if let Some(ref cid) = req.credential_id {
+            validate_credential_id(cid)?;
+        }
+
         let wallet_id = self.tee.create_wallet(&passkey_pubkey).await?;
         let now = Utc::now();
 
@@ -1318,7 +1343,7 @@ impl KmsApiServer {
             key_spec: req.key_spec,
             origin: req.origin,
             passkey_pubkey: Some(req.passkey_public_key),
-            credential_id: None,
+            credential_id: req.credential_id,
             sign_count: 0,
             status: "deriving".to_string(),
             error_msg: None,
@@ -7402,6 +7427,41 @@ mod request_deser_tests {
             "DeriveAddressRequest deser failed: {:?}",
             r.err()
         );
+    }
+}
+
+#[cfg(test)]
+mod create_key_credential_id_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_base64url_no_pad_within_limits() {
+        assert!(validate_credential_id(&webauthn::b64url_encode(&[7u8; 1])).is_ok());
+        assert!(validate_credential_id(&webauthn::b64url_encode(&[7u8; 32])).is_ok());
+        assert!(validate_credential_id(&webauthn::b64url_encode(&[0xfbu8; 1023])).is_ok());
+    }
+
+    #[test]
+    fn rejects_empty_oversized_padded_and_non_base64url() {
+        assert!(validate_credential_id("").is_err());
+        assert!(validate_credential_id(&webauthn::b64url_encode(&[7u8; 1024])).is_err());
+        assert!(validate_credential_id("AQ==").is_err()); // padded
+        assert!(validate_credential_id("+/8").is_err()); // standard alphabet
+        assert!(validate_credential_id("not base64!").is_err());
+    }
+
+    #[test]
+    fn request_without_credential_id_still_parses() {
+        let req: CreateKeyRequest = serde_json::from_str(
+            r#"{"Description":"d","KeyUsage":"SIGN_VERIFY","KeySpec":"ECC_SECG_P256K1","Origin":"EXTERNAL","PasskeyPublicKey":"04"}"#,
+        )
+        .unwrap();
+        assert!(req.credential_id.is_none());
+        let req: CreateKeyRequest = serde_json::from_str(
+            r#"{"Description":"d","KeyUsage":"SIGN_VERIFY","KeySpec":"ECC_SECG_P256K1","Origin":"EXTERNAL","PasskeyPublicKey":"04","CredentialId":"AQ"}"#,
+        )
+        .unwrap();
+        assert_eq!(req.credential_id.as_deref(), Some("AQ"));
     }
 }
 
