@@ -179,16 +179,19 @@ def main():
     except (OSError, ValueError):
         state = {}
     now = int(time.time())
-    key = "\n".join(fails)
-    new_state = {"fails": key, "alerted_at": state.get("alerted_at", 0) if key == state.get("fails") else 0}
+    # 连续失败的轮数,不看失败文本:文本每轮都可能变(到期天数递减、某一项时好时坏),
+    # 按文本比较会让告警一直被压住。旧版状态文件没有 streak,用 fails 是否非空兜底。
+    prev_streak = int(state.get("streak", 1 if state.get("fails") else 0))
+    prev_alerted = int(state.get("alerted_at", 0))
     if not fails:
-        if state.get("fails") and state.get("alerted_at"):
+        new_state = {"streak": 0, "alerted_at": 0}
+        if prev_streak and prev_alerted:
             send_telegram("✅ Passkey 信任边界巡检已恢复正常")
         log("OK")
     else:
+        new_state = {"streak": prev_streak + 1, "alerted_at": prev_alerted}
         log("FAIL " + " | ".join(fails))
-        persisted = key == state.get("fails")
-        if persisted and now - new_state["alerted_at"] >= REALERT_SECS:
+        if new_state["streak"] >= 2 and now - prev_alerted >= REALERT_SECS:
             label = read_alert_env().get("NODE_LABEL", "node")
             if send_telegram(f"🚨 [{label}] Passkey 信任边界巡检异常:\n" + "\n".join("  ✗ " + x for x in fails)):
                 new_state["alerted_at"] = now

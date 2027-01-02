@@ -52,8 +52,9 @@ mkdir -p /data/kms
 # 生产模式（仅 aastar.io origin）
 KMS_DB_PATH=/data/kms/kms.db ./kms-api-server
 
-# 调试模式（加 localhost origin，不需要重新编译）
-KMS_DB_PATH=/data/kms/kms.db KMS_ORIGIN="https://kms.aastar.io,http://localhost:5173" ./kms-api-server
+# 调试模式（加 localhost origin；localhost 必须同时出现在 KMS_RP_ID 里，否则拒绝启动。
+# TA 要认 localhost 的 rpId，需要带 dev-rpid 的构建）
+KMS_DB_PATH=/data/kms/kms.db KMS_RP_ID="aastar.io,localhost" KMS_ORIGIN="https://kms.aastar.io,http://localhost:5173" ./kms-api-server
 ```
 
 ## 3. 启动成功输出

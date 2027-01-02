@@ -18,7 +18,28 @@ fn origin_matches(pattern: &str, origin: &str) -> bool {
     if let Some(star_pos) = pattern.find('*') {
         let prefix = &pattern[..star_pos];
         let suffix = &pattern[star_pos + 1..];
-        origin.starts_with(prefix) && origin.ends_with(suffix) && origin.len() >= pattern.len() - 1
+        if origin.len() < prefix.len() + suffix.len()
+            || !origin.starts_with(prefix)
+            || !origin.ends_with(suffix)
+        {
+            return false;
+        }
+        // What the '*' stands for must be non-empty and made only of characters
+        // that can appear there: digits for a port (`host:*`), lowercase host
+        // characters otherwise. Browsers never send anything else in an origin;
+        // this keeps `https://evil.com#.aastar.io` or `http://localhost:80@evil.com`
+        // from matching should such a string ever reach us.
+        let middle = &origin[prefix.len()..origin.len() - suffix.len()];
+        if middle.is_empty() {
+            return false;
+        }
+        if prefix.ends_with(':') {
+            middle.bytes().all(|b| b.is_ascii_digit())
+        } else {
+            middle
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+        }
     } else {
         pattern == origin
     }
@@ -56,7 +77,10 @@ pub fn validate_origins_within_rp_ids(origins: &[String], rp_ids: &[String]) -> 
             .or_else(|| origin.strip_prefix("http://"))
             .ok_or_else(|| anyhow!("origin '{}' must start with http:// or https://", origin))?;
         if rest.contains('/') || rest.contains('?') || rest.contains('#') || rest.contains('@') {
-            return Err(anyhow!("origin '{}' must be a bare scheme://host[:port]", origin));
+            return Err(anyhow!(
+                "origin '{}' must be a bare scheme://host[:port]",
+                origin
+            ));
         }
         let (host, port) = match rest.rsplit_once(':') {
             Some((h, p)) => (h, Some(p)),
@@ -74,13 +98,14 @@ pub fn validate_origins_within_rp_ids(origins: &[String], rp_ids: &[String]) -> 
                 origin
             ));
         }
-        let on_rp = rp_ids
-            .iter()
-            .any(|rp| !rp.is_empty() && (base == rp.as_str() || base.ends_with(&format!(".{}", rp))));
+        let on_rp = rp_ids.iter().any(|rp| {
+            !rp.is_empty() && (base == rp.as_str() || base.ends_with(&format!(".{}", rp)))
+        });
         if !on_rp {
             return Err(anyhow!(
                 "origin '{}' is not on any configured rpId {:?}. A site outside the rpId \
-                 must never be an allowed origin: its assertions could then operate wallets",
+                 must never be an allowed origin: its assertions could then operate wallets. \
+                 Remove the origin; do NOT add its domain to KMS_RP_ID to make this pass",
                 origin,
                 rp_ids
             ));
@@ -433,9 +458,6 @@ pub fn verify_registration_response(
             cd_origin
         ));
     }
-    // Which pages actually use this KMS: evidence for tightening KMS_ORIGIN.
-    // {:?} escapes control characters (wildcard patterns admit arbitrary suffixes).
-    println!("🌐 WebAuthn origin accepted: {:?}", cd_origin);
 
     // 2. Decode attestationObject (CBOR)
     let att_obj_bytes = b64url_decode(&response.response.attestation_object)?;
@@ -533,6 +555,11 @@ pub fn verify_registration_response(
 
     // Validate it's a valid P-256 point
     EncodedPoint::from_bytes(&pubkey).map_err(|e| anyhow!("Invalid P-256 point: {:?}", e))?;
+
+    // Which pages actually use this KMS: evidence for tightening KMS_ORIGIN.
+    // Logged only after every check above passed, so a caller cannot plant
+    // arbitrary origins in the log without a valid credential.
+    println!("🌐 WebAuthn origin accepted: {:?}", cd_origin);
 
     Ok(VerifiedRegistration {
         credential_id,
@@ -674,9 +701,6 @@ pub fn verify_authentication_response(
             cd_origin
         ));
     }
-    // Which pages actually use this KMS: evidence for tightening KMS_ORIGIN.
-    // {:?} escapes control characters (wildcard patterns admit arbitrary suffixes).
-    println!("🌐 WebAuthn origin accepted: {:?}", cd_origin);
 
     // 2. Decode authenticatorData
     let auth_data = b64url_decode(&response.response.authenticator_data)?;
@@ -754,6 +778,11 @@ pub fn verify_authentication_response(
 
     let credential_id = b64url_decode(&response.id)?;
 
+    // Which pages actually use this KMS: evidence for tightening KMS_ORIGIN.
+    // Logged only after every check above passed, so a caller cannot plant
+    // arbitrary origins in the log without a valid credential.
+    println!("🌐 WebAuthn origin accepted: {:?}", cd_origin);
+
     Ok(VerifiedAuthentication {
         new_counter: sign_count,
         credential_id,
@@ -786,7 +815,11 @@ mod tests {
         assert!(v(&["https://aastar.io"], &["aastar.io"]).is_ok());
         // dev-rpid default / board A today
         assert!(v(
-            &["https://aastar.io", "https://*.aastar.io", "http://localhost:*"],
+            &[
+                "https://aastar.io",
+                "https://*.aastar.io",
+                "http://localhost:*"
+            ],
             &["aastar.io", "localhost"]
         )
         .is_ok());
@@ -828,10 +861,41 @@ mod tests {
     /// Every pattern the guard accepts must only match origins on the rpId.
     #[test]
     fn accepted_patterns_do_not_match_foreign_origins() {
-        for pat in ["https://aastar.io", "https://*.aastar.io", "http://localhost:*"] {
+        for pat in [
+            "https://aastar.io",
+            "https://*.aastar.io",
+            "http://localhost:*",
+        ] {
             assert!(!origin_matches(pat, "https://passport.idoris.ai"));
             assert!(!origin_matches(pat, "https://evilaastar.io"));
+            assert!(!origin_matches(pat, "https://aastar.io.evil.com"));
         }
+        // Strings no browser sends as an origin, but which a loose prefix/suffix
+        // match would accept.
+        for bad in [
+            "https://evil.com#.aastar.io",
+            "https://evil.com/.aastar.io",
+            "https://x@evil.com:1.aastar.io",
+            "https://.aastar.io",
+            "https://EVIL.aastar.io",
+        ] {
+            assert!(!origin_matches("https://*.aastar.io", bad), "{}", bad);
+        }
+        for bad in [
+            "http://localhost:80@evil.com",
+            "http://localhost:",
+            "http://localhost:80.evil.com",
+        ] {
+            assert!(!origin_matches("http://localhost:*", bad), "{}", bad);
+        }
+        assert!(origin_matches(
+            "https://*.aastar.io",
+            "https://a-1.b.aastar.io"
+        ));
+        assert!(origin_matches(
+            "http://localhost:*",
+            "http://localhost:5173"
+        ));
     }
 
     #[test]
