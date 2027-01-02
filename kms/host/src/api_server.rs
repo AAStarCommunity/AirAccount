@@ -57,7 +57,11 @@ pub struct CreateKeyRequest {
     /// Optional WebAuthn credential id of that passkey: base64url without padding,
     /// 1–1023 bytes once decoded. Stored so BeginAuthentication can return it in
     /// `allowCredentials`. Omitted = previous behaviour (no credential id recorded).
-    #[serde(rename = "CredentialId", skip_serializing_if = "Option::is_none", default)]
+    #[serde(
+        rename = "CredentialId",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
     pub credential_id: Option<String>,
 }
 
